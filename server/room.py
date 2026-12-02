@@ -14,8 +14,6 @@ MAX_CHAT_HISTORY = 100
 
 
 class PlayerSlot:
-    __slots__ = ("username", "seat", "ready", "connected", "score")
-
     def __init__(self, username, seat, score=1000):
         self.username = username
         self.seat = seat
@@ -59,12 +57,9 @@ class Room:
         return [slot.username for slot in self.players] + list(self.spectators)
 
     def add_player(self, username, score=1000):
-        """加入玩家席位，返回席位号；满员返回 None。"""
-        if len(self.players) >= MAX_PLAYERS:
-            return None
+        """加入玩家席位；调用方保证房间未满。"""
         seat = len(self.players)      # 席位是连续的 0..n-1
         self.players.append(PlayerSlot(username, seat, score))
-        return seat
 
     def remove_member(self, username):
         """移除玩家或观战者；玩家离席后重新编号并清空当前对局。"""
@@ -76,11 +71,8 @@ class Room:
             self.game = None
             if self.owner == username:
                 self.owner = self.players[0].username if self.players else ""
-            return True
-        if username in self.spectators:
+        elif username in self.spectators:
             self.spectators.remove(username)
-            return True
-        return False
 
     def add_chat(self, username, text):
         self.chats.append({

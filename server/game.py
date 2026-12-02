@@ -33,15 +33,11 @@ class GomokuGame:
         return BLACK if seat == self.black_seat else WHITE
 
     def apply_move(self, seat, row, col):
-        """校验并落子；非法落子抛出 MoveError。"""
+        """校验并落子；非法落子抛出 MoveError（坐标范围已由服务器校验）。"""
         if self.finished:
             raise MoveError("对局已结束")
-        if seat not in (0, 1):
-            raise MoveError("席位非法")
         if self.stone_of(seat) != self.turn:
             raise MoveError("还没轮到你落子")
-        if not (0 <= row < BOARD_SIZE and 0 <= col < BOARD_SIZE):
-            raise MoveError("落子位置超出棋盘")
         if self.board[row][col] != EMPTY:
             raise MoveError("该位置已有棋子")
 

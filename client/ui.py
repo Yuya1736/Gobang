@@ -235,11 +235,11 @@ class LobbyView(tk.Frame):
         self._update_user_label()
 
     def _update_user_label(self):
-        user = self.app.user or {}
+        user = self.app.user
         self.user_label.config(
             text="%s   积分 %s   胜 %d / 负 %d / 平 %d" % (
-                user.get("username", ""), user.get("score", ""),
-                user.get("wins", 0), user.get("losses", 0), user.get("draws", 0)))
+                user["username"], user["score"],
+                user["wins"], user["losses"], user["draws"]))
 
     def set_rooms(self, rooms):
         """整表重绘房间列表。"""
@@ -268,7 +268,7 @@ class LobbyView(tk.Frame):
     def create_room(self):
         name = simpledialog.askstring(
             "创建房间", "请输入房间名称：", parent=self,
-            initialvalue="%s的房间" % self.app.user.get("username", ""))
+            initialvalue="%s的房间" % self.app.user["username"])
         if name:
             self.app.create_room(name.strip())
 
@@ -308,7 +308,6 @@ class RoomView(tk.Frame):
         self.app = app
         self.snapshot = None
         self.move_pending = False
-        self.shown_results = set()
         self.hover_item = None
 
         top = tk.Frame(self, bg=CARD_BG, height=56)
@@ -419,18 +418,16 @@ class RoomView(tk.Frame):
 
     def apply(self, snapshot):
         """应用一份完整快照并重绘界面；旧版本的快照直接丢弃。"""
-        if snapshot is None:
-            return
         current = self.snapshot
         if (current is not None
-                and current.get("room_id") == snapshot.get("room_id")
-                and snapshot.get("revision", 0) < current.get("revision", 0)):
+                and (current["room_id"] != snapshot["room_id"]
+                     or snapshot["revision"] < current["revision"])):
             return
         self.snapshot = snapshot
         game = snapshot.get("game")
-        you = snapshot.get("you") or {}
-        role = you.get("role")
-        my_seat = you.get("seat")
+        you = snapshot["you"]
+        role = you["role"]
+        my_seat = you["seat"]
 
         self.title_label.config(text=snapshot["name"])
         self.id_label.config(text="房间号 %d · 房主 %s"
@@ -451,16 +448,16 @@ class RoomView(tk.Frame):
         self._render_buttons(snapshot, role)
         self._draw_board(snapshot)
 
-        spectators = snapshot.get("spectators") or []
+        spectators = snapshot["spectators"]
         self.spectator_label.config(
             text="观战者（%d）：%s" % (len(spectators),
                                       "、".join(spectators) if spectators else "无"))
         if snapshot.get("chat") is not None:
             self._set_chat(snapshot["chat"])
-        if role == "player" and my_seat is not None:
-            for player in snapshot.get("players", []):
+        if role == "player":
+            for player in snapshot["players"]:
                 if player["seat"] == my_seat:
-                    self.app.update_user_score(player.get("score"))
+                    self.app.update_user_score(player["score"])
 
     @staticmethod
     def stone_text(game, seat):
@@ -471,7 +468,7 @@ class RoomView(tk.Frame):
         return "黑方" if seat == 0 else "白方"
 
     def _render_players(self, snapshot, my_seat):
-        players = {p["seat"]: p for p in snapshot.get("players", [])}
+        players = {p["seat"]: p for p in snapshot["players"]}
         for seat in (0, 1):
             widgets = self.player_cards[seat]
             player = players.get(seat)
@@ -506,11 +503,11 @@ class RoomView(tk.Frame):
 
     def _render_status(self, snapshot, game, role, my_seat):
         status = snapshot["status"]
-        players = snapshot.get("players", [])
+        players = snapshot["players"]
         if status == "waiting":
             if len(players) < 2:
                 main = "等待对手加入房间…"
-            elif all(p.get("ready") for p in players):
+            elif all(p["ready"] for p in players):
                 main = "双方已准备，即将开局"
             else:
                 main = "等待双方点击「准备」后开始对局"
@@ -521,7 +518,7 @@ class RoomView(tk.Frame):
             turn_name = turn_slot["username"] if turn_slot else "—"
             main = "对局进行中 · 轮到%s（%s）" % (turn_name, STONE_NAME[turn])
             sub = ""
-            if role == "player" and my_seat is not None:
+            if role == "player":
                 my_stone = BLACK if game["black_seat"] == my_seat else WHITE
                 if my_stone == turn:
                     main = "轮到你落子（%s）" % STONE_NAME[turn]
@@ -531,11 +528,11 @@ class RoomView(tk.Frame):
             elif role == "spectator":
                 sub = "观战模式 · 棋盘实时同步"
             if not sub:
-                sub = "已落子 %d 手" % (game.get("moves", 0) if game else 0)
+                sub = "已落子 %d 手" % game["moves"]
         else:
             winner = game["winner"] if game else 0
             if winner == 3:
-                main = "对局结束 · 平局（%s）" % (game.get("reason") or "棋盘已满")
+                main = "对局结束 · 平局（%s）" % (game["reason"] or "棋盘已满")
             elif winner in (1, 2):
                 slot = next((p for p in players if p["stone"] == winner), None)
                 name = slot["username"] if slot else STONE_NAME[winner]
@@ -543,18 +540,18 @@ class RoomView(tk.Frame):
             else:
                 main = "对局已结束"
             sub = "原因：%s · 点击「准备」可开始下一局（先手轮换）" % (
-                game.get("reason") or "—")
+                game["reason"] or "—")
         color = SUCCESS if status == "finished" else (ACCENT if status == "playing" else TEXT)
         self.status_label.config(text=main, fg=color)
         self.turn_label.config(text=sub)
 
     def _render_buttons(self, snapshot, role):
         status = snapshot["status"]
-        you = snapshot.get("you") or {}
+        you = snapshot["you"]
         if role == "player":
             self.ready_btn.grid(row=0, column=0, sticky="we", padx=(0, 4))
             self.resign_btn.grid(row=0, column=1, sticky="we", padx=4)
-            self.ready_btn.config(text="取消准备" if you.get("ready") else "准备",
+            self.ready_btn.config(text="取消准备" if you["ready"] else "准备",
                                   state="disabled" if status == "playing" else "normal")
             self.resign_btn.config(state="normal" if status == "playing" else "disabled")
             self.leave_btn.grid(row=0, column=2, sticky="we", padx=(4, 0))
@@ -593,13 +590,13 @@ class RoomView(tk.Frame):
             for c in range(BOARD_SIZE):
                 if board[r][c] != EMPTY:
                     self._draw_stone(r, c, board[r][c])
-        if game.get("last_move"):
+        if game["last_move"]:
             lr, lc = game["last_move"]
             x, y = MARGIN + lc * STEP, MARGIN + lr * STEP
             canvas.create_oval(x - 5, y - 5, x + 5, y + 5,
                                fill="#e53e3e" if board[lr][lc] == BLACK else "#c53030",
                                outline="")
-        if game.get("win_line"):
+        if game["win_line"]:
             points = [(MARGIN + c * STEP, MARGIN + r * STEP) for r, c in game["win_line"]]
             if len(points) >= 2:
                 canvas.create_line(points[0][0], points[0][1],
@@ -629,25 +626,22 @@ class RoomView(tk.Frame):
 
     def _can_move(self):
         snapshot = self.snapshot
-        if not snapshot or snapshot["status"] != "playing" or self.move_pending:
+        if not snapshot or self.move_pending:
             return False
         game = snapshot.get("game")
-        you = snapshot.get("you") or {}
+        you = snapshot["you"]
         if not game or game["finished"] or you.get("role") != "player":
             return False
         my_stone = BLACK if game["black_seat"] == you.get("seat") else WHITE
-        return my_stone == game["turn"]
+        return game["turn"] == my_stone
 
     def _cell_at(self, x, y):
-        """像素坐标 -> 最近的棋盘交叉点。"""
+        """像素坐标 -> 最近的棋盘交叉点；在棋盘外返回 None。"""
         if not (MARGIN - STEP / 2 <= x <= BOARD_PX - MARGIN + STEP / 2 and
                 MARGIN - STEP / 2 <= y <= BOARD_PX - MARGIN + STEP / 2):
             return None
-        c = int(round((x - MARGIN) / STEP))
-        r = int(round((y - MARGIN) / STEP))
-        if 0 <= r < BOARD_SIZE and 0 <= c < BOARD_SIZE:
-            return r, c
-        return None
+        return (int(round((y - MARGIN) / STEP)),
+                int(round((x - MARGIN) / STEP)))
 
     def on_board_motion(self, event):
         self._clear_hover()
@@ -690,14 +684,13 @@ class RoomView(tk.Frame):
 
     def _restore_turn_hint(self):
         if self.snapshot:
-            you = self.snapshot.get("you") or {}
+            you = self.snapshot["you"]
             self._render_status(self.snapshot, self.snapshot.get("game"),
-                                you.get("role"), you.get("seat"))
+                                you["role"], you["seat"])
 
     def _move_done(self, data):
         self.move_pending = False
-        if data.get("snapshot"):
-            self.app.apply_snapshot(data["snapshot"])
+        self.app.apply_snapshot(data["snapshot"])
 
     def _move_failed(self, exc):
         self.move_pending = False
@@ -705,21 +698,21 @@ class RoomView(tk.Frame):
         self.after(1800, self._restore_turn_hint)
 
     def toggle_ready(self):
-        you = (self.snapshot or {}).get("you") or {}
-        self.app.request("room.ready", {"ready": not you.get("ready", False)},
-                         on_ok=lambda data: self.app.apply_snapshot(data.get("snapshot")),
+        you = self.snapshot["you"]
+        self.app.request("room.ready", {"ready": not you["ready"]},
+                         on_ok=lambda data: self.app.apply_snapshot(data["snapshot"]),
                          on_err=self._flash_error)
 
     def resign(self):
         if not messagebox.askyesno("确认认输", "确定要认输吗？本局将判对手获胜。", parent=self):
             return
         self.app.request("game.resign", {},
-                         on_ok=lambda data: self.app.apply_snapshot(data.get("snapshot")),
+                         on_ok=lambda data: self.app.apply_snapshot(data["snapshot"]),
                          on_err=self._flash_error)
 
     def leave_room(self):
-        if (self.snapshot and self.snapshot["status"] == "playing"
-                and (self.snapshot.get("you") or {}).get("role") == "player"):
+        if (self.snapshot["status"] == "playing"
+                and self.snapshot["you"]["role"] == "player"):
             messagebox.showinfo("提示", "对局进行中不能离开，请先认输。", parent=self)
             return
         self.app.request("room.leave", {}, on_ok=lambda _data: self.app.show_lobby(),
@@ -747,9 +740,9 @@ class RoomView(tk.Frame):
 
     def append_chat(self, message):
         self.chat_text.config(state="normal")
-        me = (self.app.user or {}).get("username") == message["user"]
+        me = self.app.user["username"] == message["user"]
         self.chat_text.insert("end", "[%s] %s：%s\n" % (
-            message.get("time", ""), message["user"], message["text"]),
+            message["time"], message["user"], message["text"]),
             "me" if me else None)
         self.chat_text.config(state="disabled")
         self.chat_text.see("end")
@@ -761,12 +754,8 @@ class RoomView(tk.Frame):
         self.chat_text.see("end")
 
     def show_result(self, data):
-        """展示结算结果；同一局只弹一次。"""
-        serial = data.get("game_serial")
-        if serial in self.shown_results:
-            return
-        self.shown_results.add(serial)
-        scores = data.get("scores") or {}
+        """展示结算结果。"""
+        scores = data["scores"]
         lines = ["%s（%s）" % (data.get("winner_name") or "—",
                               data.get("reason") or "")]
         for name, info in scores.items():
@@ -777,13 +766,13 @@ class RoomView(tk.Frame):
         messagebox.showinfo("对局结束",
                             "%s\n\n%s" % (lines[0], "\n".join(lines[1:])),
                             parent=self)
-        me = (self.app.user or {}).get("username")
-        if me and me in scores:
-            self.app.update_user_score(scores[me].get("score"))
-        for name, user in (data.get("users") or {}).items():
-            if me == name:
-                self.app.user.update(user)
-                self.app._save_config()
+        me = self.app.user["username"]
+        if me in scores:
+            self.app.update_user_score(scores[me]["score"])
+        users = data.get("users") or {}
+        if me in users:
+            self.app.user.update(users[me])
+            self.app._save_config()
         self.app.update_user_score(None)
 
 
@@ -810,7 +799,6 @@ class GomokuApp(tk.Tk):
         self.port = int(self.config_data.get("port", 9527))
         self.view = None
         self.room_view = None
-        self.room_enter_requested = False
         self.ui_queue = queue.Queue()
         self.reconnecting = False
         self.logging_out = False
@@ -891,7 +879,6 @@ class GomokuApp(tk.Tk):
         self.update_idletasks()
 
     def show_lobby(self):
-        self.room_enter_requested = False
         self._clear_view()
         view = LobbyView(self)
         view.pack(fill="both", expand=True)
@@ -899,7 +886,7 @@ class GomokuApp(tk.Tk):
         self.fetch_rooms()
 
     def show_room(self, snapshot):
-        if (self.room_view is not None and snapshot and self.room_view.snapshot
+        if (self.room_view is not None
                 and self.room_view.snapshot["room_id"] == snapshot["room_id"]):
             self.room_view.apply(snapshot)
             return
@@ -908,21 +895,14 @@ class GomokuApp(tk.Tk):
         view.pack(fill="both", expand=True)
         self.view = view
         self.room_view = view
-        self.room_enter_requested = False
 
     def apply_snapshot(self, snapshot):
-        if not snapshot:
-            return
-        if self.room_view is not None:
-            if (self.room_view.snapshot is None
-                    or self.room_view.snapshot["room_id"] == snapshot["room_id"]):
-                self.room_view.apply(snapshot)
-            return
-        if self.room_enter_requested:
-            self.show_room(snapshot)
+        """把服务器快照应用到当前房间界面；不在房间时忽略。"""
+        if snapshot and self.room_view is not None:
+            self.room_view.apply(snapshot)
 
-    def update_user_score(self, score):
-        if score is not None and self.user is not None:
+    def update_user_score(self, score=None):
+        if score is not None:
             self.user["score"] = score
         if isinstance(self.view, LobbyView):
             self.view._update_user_label()
@@ -931,21 +911,12 @@ class GomokuApp(tk.Tk):
 
     def request(self, msg_type, data=None, on_ok=None, on_err=None):
         """后台线程发请求，回调经 ui_queue 回到主线程。"""
-        if self.net is None or not self.net.alive:
+        net = self.net
+        if net is None or not net.alive:
             if on_err:
                 on_err(NetworkError("连接已断开"))
             return
-        net = self.net
-
-        def worker():
-            try:
-                result = net.request(msg_type, data)
-            except Exception as exc:
-                self.ui_queue.put((on_err, exc))
-            else:
-                self.ui_queue.put((on_ok, result))
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._run_worker(lambda: net.request(msg_type, data), on_ok, on_err)
 
     def _pump(self):
         net = self.net
@@ -973,7 +944,8 @@ class GomokuApp(tk.Tk):
         if not self._closing:
             self.after(50, self._pump)
 
-    def _run_worker(self, worker, ok, fail):
+    def _run_worker(self, worker, ok=None, fail=None):
+        """在后台线程执行 worker，并把结果或异常交回主线程。"""
         def run():
             try:
                 result = worker()
@@ -983,6 +955,17 @@ class GomokuApp(tk.Tk):
                 self.ui_queue.put((ok, result))
 
         threading.Thread(target=run, daemon=True).start()
+
+    @staticmethod
+    def _resume_worker(host, port, token):
+        """建立连接并凭 token 恢复会话；失败时关闭连接并抛出异常。"""
+        net = NetClient()
+        try:
+            net.connect(host, port)
+            return net, net.request("resume", {"token": token})
+        except Exception:
+            net.close()
+            raise
 
     # ================== 登录 / 注册 ==================
 
@@ -1028,17 +1011,6 @@ class GomokuApp(tk.Tk):
         if isinstance(self.view, LoginView):
             self.view.set_busy(True, "检测到上次登录信息，正在恢复会话…")
 
-        def worker():
-            net = NetClient()
-            try:
-                net.connect(self.config_data.get("host", "127.0.0.1"),
-                            int(self.config_data.get("port", 9527)))
-                res = net.request("resume", {"token": token})
-                return net, res
-            except Exception:
-                net.close()
-                raise
-
         def ok(result):
             net, res = result
             self.net = net
@@ -1046,7 +1018,6 @@ class GomokuApp(tk.Tk):
             self.user = res["user"]
             self._save_config()
             if res.get("snapshot"):
-                self.room_enter_requested = True
                 self.show_room(res["snapshot"])
             else:
                 self.show_lobby()
@@ -1058,17 +1029,13 @@ class GomokuApp(tk.Tk):
                 self.view.set_busy(False, "上次会话已失效，请重新登录")
                 self.view.set_status(str(exc), MUTED)
 
-        self._run_worker(worker, ok, fail)
+        self._run_worker(
+            lambda: self._resume_worker(self.host, self.port, token), ok, fail)
 
     def logout(self):
         self.logging_out = True
-        self.request("logout", {}, on_ok=lambda _data: self._do_logout(),
-                     on_err=lambda exc: self._do_logout())
-        self.after(600, self._ensure_logout)
-
-    def _ensure_logout(self):
-        if self.logging_out:
-            self._do_logout()
+        self.request("logout", {}, on_ok=lambda _: self._do_logout(),
+                     on_err=lambda _: self._do_logout())
 
     def _do_logout(self):
         self.logging_out = False
@@ -1091,27 +1058,23 @@ class GomokuApp(tk.Tk):
     def fetch_rooms(self):
         def ok(data):
             if isinstance(self.view, LobbyView):
-                self.view.set_rooms(data.get("rooms", []))
+                self.view.set_rooms(data["rooms"])
         self.request("rooms", {}, on_ok=ok)
 
     def create_room(self, name):
-        self.room_enter_requested = True
+        def ok(data):
+            self.show_room(data["snapshot"])
 
         def fail(exc):
-            self.room_enter_requested = False
             messagebox.showerror("创建房间失败", str(exc), parent=self)
 
-        self.request("room.create", {"name": name}, on_err=fail)
+        self.request("room.create", {"name": name}, on_ok=ok, on_err=fail)
 
     def join_room(self, room_id, role):
-        self.room_enter_requested = True
-
         def ok(data):
-            if data.get("snapshot"):
-                self.show_room(data["snapshot"])
+            self.show_room(data["snapshot"])
 
         def fail(exc):
-            self.room_enter_requested = False
             if isinstance(self.view, LobbyView):
                 self.view.hint.config(text=str(exc), fg=DANGER)
 
@@ -1143,7 +1106,7 @@ class GomokuApp(tk.Tk):
         def ok(data):
             for item in tree.get_children():
                 tree.delete(item)
-            ranking = data.get("ranking", [])
+            ranking = data["ranking"]
             for row in ranking:
                 tree.insert("", "end", values=(row["rank"], row["username"],
                                                row["score"], row["wins"],
@@ -1169,34 +1132,32 @@ class GomokuApp(tk.Tk):
         data = event.get("data") or {}
         if name == "rooms_changed":
             if isinstance(self.view, LobbyView):
-                self.view.set_rooms(data.get("rooms", []))
+                self.view.set_rooms(data["rooms"])
         elif name == "room_state":
             self.apply_snapshot(data)
         elif name == "chat":
-            if (self.room_view is not None and self.room_view.snapshot
-                    and self.room_view.snapshot["room_id"] == data.get("room_id")):
-                self.room_view.append_chat(data.get("message") or {})
+            if (self.room_view is not None
+                    and self.room_view.snapshot["room_id"] == data["room_id"]):
+                self.room_view.append_chat(data["message"])
         elif name == "game_start":
             if self.room_view is not None:
                 self.room_view.append_system("对局开始（第 %s 局）"
-                                             % data.get("game_serial"))
-                self.room_view.shown_results.discard(data.get("game_serial"))
+                                             % data["game_serial"])
         elif name == "game_over":
             if self.room_view is not None:
                 self.room_view.show_result(data)
         elif name == "room_notice":
             if self.room_view is not None:
-                self.room_view.append_system(data.get("text", ""))
+                self.room_view.append_system(data["text"])
         elif name == "room_closed":
             if self.room_view is not None:
-                messagebox.showinfo("房间关闭", data.get("reason", "房间已解散"),
-                                    parent=self)
+                messagebox.showinfo("房间关闭", data["reason"], parent=self)
                 self.show_lobby()
         elif name == "kicked":
             self.net = None
             self.token = None
             self._save_config()
-            messagebox.showinfo("会话结束", data.get("reason", "会话结束"), parent=self)
+            messagebox.showinfo("会话结束", data["reason"], parent=self)
             self.show_login()
 
     # ================== 断线重连 ==================
@@ -1224,14 +1185,10 @@ class GomokuApp(tk.Tk):
                 attempt += 1
                 self.ui_queue.put((lambda n=attempt: self._show_banner(
                     "连接已断开，正在重连…（第 %d 次）" % n), None))
-                net = NetClient()
                 try:
-                    net.connect(host, port)
-                    res = net.request("resume", {"token": token})
-                    return net, res
+                    return self._resume_worker(host, port, token)
                 except Exception as exc:
                     last_error = str(exc)
-                    net.close()
                     time.sleep(1.5)
             raise NetworkError("重连失败：%s" % last_error)
 

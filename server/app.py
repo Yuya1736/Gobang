@@ -159,9 +159,7 @@ class GameServer:
         """解析请求 → 调用处理器 → 回送响应。"""
         req_id = msg.get("id")
         msg_type = msg.get("type")
-        data = msg.get("data")
-        if not isinstance(data, dict):
-            data = {}
+        data = msg.get("data") or {}
         try:
             if not isinstance(msg_type, str):
                 raise ServerError("报文缺少 type 字段")
@@ -243,9 +241,7 @@ class GameServer:
                 self.conn_sessions.pop(sess.conn, None)
             sess.bind(conn)
             self.conn_sessions[conn] = sess
-            user = self.db.get_user(sess.username)
-            if user is not None:
-                sess.user = user
+            sess.user = self.db.get_user(sess.username)
             room = self.rooms.get(sess.room_id) if sess.room_id else None
 
         snapshot = None
@@ -278,9 +274,10 @@ class GameServer:
         with room.lock:
             user = self.db.get_user(session.username)
             room.add_player(session.username, user["score"] if user else 1000)
-        session.room_id = room.id
+            session.room_id = room.id
+            snapshot = room.snapshot(session.username)
         self.push_room(room)
-        return {"room_id": room.id}
+        return {"room_id": room.id, "snapshot": snapshot}
 
     def handle_room_join(self, session, data, conn):
         """以玩家或观战者身份加入房间，响应中附带首份完整快照。"""
@@ -295,8 +292,6 @@ class GameServer:
             if session.room_id is not None:
                 raise ServerError("请先离开当前房间")
             with room.lock:
-                if room.player(session.username) or room.is_spectator(session.username):
-                    raise ServerError("你已在该房间中")
                 if role == "player":
                     if room.status == ROOM_PLAYING:
                         raise ServerError("对局已开始，请选择观战")
@@ -322,18 +317,14 @@ class GameServer:
                 raise ServerError("对局进行中，请先认输或直接退出客户端（判负）")
             room.remove_member(session.username)
             empty = not room.players and not room.spectators
-            remaining = room.members()
         session.room_id = None
         if empty:
             self._delete_room(room, "房间已解散")
         else:
             self.push_room(room)
-            for name in remaining:
-                sess = self.online.get(name)
-                if sess is not None and sess.online:
-                    sess.send({"type": "event", "event": "room_notice",
-                               "data": {"room_id": room.id,
-                                        "text": "%s 离开了房间" % session.username}})
+            self._room_event(room, "room_notice",
+                             {"room_id": room.id,
+                              "text": "%s 离开了房间" % session.username})
         return {}
 
     def handle_room_ready(self, session, data, conn):
@@ -433,7 +424,7 @@ class GameServer:
     # ==================== 房间内部逻辑 ====================
 
     def _current_room(self, session):
-        if session is None or session.room_id is None:
+        if session.room_id is None:
             return None
         with self.lock:
             return self.rooms.get(session.room_id)
@@ -441,15 +432,12 @@ class GameServer:
     def _room_list(self):
         with self.lock:
             rooms = list(self.rooms.values())
-        infos = [room.public_info() for room in rooms]
-        infos.sort(key=lambda r: r["id"])
-        return infos
+        return [room.public_info() for room in rooms]
 
     def _can_start(self, room):
-        """调用方需持有 room.lock。"""
+        """调用方需持有 room.lock：两名玩家都已准备。"""
         return (len(room.players) == MAX_PLAYERS
-                and all(slot.ready for slot in room.players)
-                and room.status != ROOM_PLAYING)
+                and all(slot.ready for slot in room.players))
 
     def _start_game(self, room):
         """调用方需持有 room.lock。奇数局 0 号席位执黑，偶数局 1 号执黑。"""
@@ -465,24 +453,16 @@ class GameServer:
         if game is None or not game.finished or game.settled:
             return None
         game.settled = True
-        black = next((s for s in room.players if s.seat == game.black_seat), None)
-        white = next((s for s in room.players if s.seat != game.black_seat), None)
-        if black is None or white is None:
-            return {"room_id": room.id, "game_serial": game.serial,
-                    "winner_stone": game.winner, "winner_name": "",
-                    "reason": game.reason, "scores": {}, "move_count": len(game.moves)}
+        # 开局时保证两个席位都已就座，players 按席位顺序排列
+        black = room.players[game.black_seat]
+        white = room.players[1 - game.black_seat]
         scores = self.db.settle_game(black.username, white.username, game.winner,
                                      room.name, len(game.moves), game.reason)
         users = {}
         for slot in (black, white):
-            if slot.username in scores:
-                slot.score = scores[slot.username]["score"]
-                user = self.db.get_user(slot.username)
-                if user is not None:
-                    users[slot.username] = user
-                    sess = self.online.get(slot.username)
-                    if sess is not None:
-                        sess.user = user
+            slot.score = scores[slot.username]["score"]
+            users[slot.username] = self.db.get_user(slot.username)
+            self.online[slot.username].user = users[slot.username]
         if game.winner == 3:
             winner_name = "平局"
         else:
@@ -567,8 +547,6 @@ class GameServer:
 
     def _destroy_session(self, sess, reason):
         """销毁会话：退出房间、必要时判负结算，再从会话表清理。"""
-        if sess is None:
-            return
         with self.lock:
             if sess.closed:
                 return

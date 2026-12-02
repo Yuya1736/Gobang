@@ -18,7 +18,6 @@ class NetworkError(Exception):
 class NetClient:
     def __init__(self):
         self.sock = None
-        self.reader = None
         self.events = queue.Queue()        # 服务器推送事件 + 断线通知
         self._pending = {}                 # 请求 id -> 等待队列
         self._pending_lock = threading.Lock()
@@ -40,17 +39,14 @@ class NetClient:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         set_keepalive(sock)
         self.sock = sock
-        self.reader = sock.makefile("rb")
         self._alive = True
-        threading.Thread(target=self._recv_loop, daemon=True).start()
+        reader = sock.makefile("rb")
+        threading.Thread(target=self._recv_loop, args=(reader,), daemon=True).start()
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
         return self
 
-    def _recv_loop(self):
+    def _recv_loop(self, reader):
         """读一行报文：带 id 的响应交给等待线程，事件放入队列。"""
-        reader = self.reader
-        if reader is None:            # 接收线程只在 connect() 成功后启动
-            return
         reason = "服务器关闭了连接"
         try:
             while not self._closed:

@@ -54,7 +54,7 @@ py -X utf8 docs/make_report.py            # -X utf8 避免 Windows 控制台编�
   `_can_start` / `_start_game` / `_settle_if_needed` 等内部方法要求调用方已持有 `room.lock`。
 - **状态同步**：任何状态变化都调用 `push_room()` 向每个成员推送完整快照（`room_state` 事件，
   不含聊天历史），并递增 `room.revision`；同时 `broadcast_lobby()` 推送房间列表。
-  只有 `room.join` 的响应里附带含聊天历史的初始快照。
+  `room.create` 和 `room.join` 的响应里附带首份房间快照（`room.join` 含聊天历史）。
 - **会话与断线重连**：`Session` 绑定 token，可跨 TCP 连接存活。TCP 断开只 `mark_offline()` 并保留席位；
   巡检线程每 5 秒清理超过 `GRACE_SECONDS`(60s) 未重连的会话。`_destroy_session` 负责退出房间、
   对局中判负、结算、清理表项。`resume` 请求凭 token 绑定新连接并返回房间快照。
