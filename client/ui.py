@@ -161,7 +161,7 @@ class LoginView(tk.Frame):
 
         tk.Label(outer, text="局域网联机：主机运行本程序会自动开服，其他电脑运行同一程序，\n"
                              "在登录页填写主机的局域网 IP 与端口即可加入。\n"
-                             "黑棋禁手：三三 / 四四 / 长连（黑棋判负）；白棋无禁手。",
+                             "黑棋禁手：三三 / 四四 / 长连（黑棋判负）；白棋无禁手，五连 / 长连 / 双活三 / 双活四均获胜。",
                  font=FONT_SMALL, fg=MUTED, bg=APP_BG, justify="center").pack(pady=(16, 0))
 
     def set_status(self, text, color=MUTED):
@@ -336,6 +336,16 @@ class RoomView(tk.Frame):
         self.move_pending = False
         self.shown_results = set()
         self.hover_item = None
+        # 终局闪烁 / 横幅状态（正常胜负、禁手、认输、平局共用）
+        self._end_serial = None
+        self._end_points = set()
+        self._end_banner_text = ""
+        self._end_active = False
+        self._end_visible = True
+        self._end_banner = None
+        self._end_after_ids = []
+        self._pending_end = None
+        self._end_result_text = None
 
         top = tk.Frame(self, bg=CARD_BG, height=56)
         top.pack(fill="x")
@@ -446,6 +456,11 @@ class RoomView(tk.Frame):
 
         self.apply(snapshot)
 
+    def destroy(self):
+        """离开房间/关闭窗口时取消终局动画的 after 回调。"""
+        self._cancel_end_timers()
+        super().destroy()
+
     # ================== 状态渲染 ==================
 
     def apply(self, snapshot):
@@ -460,6 +475,9 @@ class RoomView(tk.Frame):
         self._play_state_sounds(current, snapshot)
         self.snapshot = snapshot
         game = snapshot.get("game")
+        new_serial = (game or {}).get("serial")
+        if self._end_serial is not None and new_serial != self._end_serial:
+            self._reset_end_state()
         you = snapshot.get("you") or {}
         role = you.get("role")
         my_seat = you.get("seat")
@@ -478,10 +496,11 @@ class RoomView(tk.Frame):
             role_text = ""
         self.role_label.config(text=role_text)
 
+        self._handle_end_state(current, snapshot)
         self._render_players(snapshot, my_seat)
         self._render_status(snapshot, game, role, my_seat)
         self._render_buttons(snapshot, role)
-        self._draw_board(snapshot)
+        self._draw_current_board()
 
         spectators = snapshot.get("spectators") or []
         self.spectator_label.config(
@@ -547,7 +566,8 @@ class RoomView(tk.Frame):
             else:
                 main = "等待双方点击「准备」后开始对局"
             sub = ("双方就绪后自动开局，黑棋先行，每局轮换。\n"
-                   "黑棋禁手：三三 / 四四 / 长连；白棋无禁手")
+                   "黑棋禁手：三三 / 四四 / 长连；白棋无禁手，"
+                   "五连 / 长连 / 双活三 / 双活四均获胜")
         elif status == "playing":
             turn = game["turn"]
             turn_slot = next((p for p in players if p["stone"] == turn), None)
@@ -565,22 +585,19 @@ class RoomView(tk.Frame):
                 sub = "观战模式 · 棋盘实时同步"
             if not sub:
                 sub = "已落子 %d 手" % (game.get("moves", 0) if game else 0)
-            if game.get("forbidden"):
-                sub += " · 红叉为黑棋禁手点"
         else:
             winner = game["winner"] if game else 0
             if winner == 3:
-                main = "对局结束 · 平局（%s）" % (game.get("reason") or "棋盘已满")
+                main = "对局结束 · 平局（%s）" % (game.get("reason") or "握手言和")
             elif winner in (1, 2):
                 slot = next((p for p in players if p["stone"] == winner), None)
                 name = slot["username"] if slot else STONE_NAME[winner]
                 main = "对局结束 · %s（%s）获胜" % (name, STONE_NAME[winner])
             else:
                 main = "对局已结束"
-            foul = (game or {}).get("foul")
-            if foul:
-                sub = "原因：%s · 黑棋触发%s，白棋获胜；点击「准备」开始下一局" % (
-                    game.get("reason") or "—", foul.get("label") or "禁手")
+            if self._end_active and not self._end_banner:
+                main = "对局结束 · 结果揭晓中…"
+                sub = "闪烁结束后显示胜负横幅"
             else:
                 sub = "原因：%s · 点击「准备」可开始下一局（先手轮换）" % (
                     game.get("reason") or "—")
@@ -608,8 +625,41 @@ class RoomView(tk.Frame):
 
     # ================== 棋盘绘制 ==================
 
-    def _draw_board(self, snapshot):
+    def _draw_current_board(self):
+        """按当前终局动画状态重绘棋盘与横幅。"""
+        if self.snapshot is None:
+            return
+        hidden = set()
+        if self._end_active and not self._end_visible:
+            hidden = self._end_points
+        self._draw_board(self.snapshot, hidden_stones=hidden,
+                         show_win_line=not hidden)
+        if self._end_banner:
+            self._draw_end_banner()
+
+    def _draw_end_banner(self):
+        """黑底白字终局横幅。
+
+        坐标以左下角交叉点为 (0, 0)，单位为格：
+        左上 (2.5, 3.5)、右上 (11.5, 3.5)、左下 (2.5, 2)。
+        """
+        if not self._end_banner:
+            return
+        x1 = MARGIN + 2.5 * STEP
+        x2 = MARGIN + 11.5 * STEP
+        y_top = MARGIN + (BOARD_SIZE - 1 - 3.5) * STEP
+        y_bottom = MARGIN + (BOARD_SIZE - 1 - 2.0) * STEP
+        self.board.create_rectangle(x1, y_top, x2, y_bottom,
+                                    fill="#000000", outline="",
+                                    tags=("end_banner",))
+        self.board.create_text((x1 + x2) / 2, (y_top + y_bottom) / 2,
+                               text=self._end_banner, fill="#ffffff",
+                               font=("Microsoft YaHei", 18, "bold"),
+                               tags=("end_banner",))
+
+    def _draw_board(self, snapshot, hidden_stones=None, show_win_line=True):
         canvas = self.board
+        hidden_stones = hidden_stones or set()
         canvas.delete("all")
         game = snapshot.get("game")
         canvas.create_rectangle(8, 8, BOARD_PX - 8, BOARD_PX - 8,
@@ -631,44 +681,23 @@ class RoomView(tk.Frame):
         board = game["board"]
         for r in range(BOARD_SIZE):
             for c in range(BOARD_SIZE):
-                if board[r][c] != EMPTY:
+                if board[r][c] != EMPTY and (r, c) not in hidden_stones:
                     self._draw_stone(r, c, board[r][c])
         if game.get("last_move"):
             lr, lc = game["last_move"]
-            x, y = MARGIN + lc * STEP, MARGIN + lr * STEP
-            canvas.create_oval(x - 5, y - 5, x + 5, y + 5,
-                               fill="#e53e3e" if board[lr][lc] == BLACK else "#c53030",
-                               outline="")
-        if game.get("win_line"):
+            if (lr, lc) not in hidden_stones:
+                x, y = MARGIN + lc * STEP, MARGIN + lr * STEP
+                canvas.create_oval(x - 5, y - 5, x + 5, y + 5,
+                                   fill="#e53e3e" if board[lr][lc] == BLACK else "#c53030",
+                                   outline="")
+        # 双活三 / 双活四没有单一五连线，不再额外画线。
+        shape = (game.get("result") or {}).get("shape")
+        if show_win_line and game.get("win_line") and shape in ("five", "overline"):
             points = [(MARGIN + c * STEP, MARGIN + r * STEP) for r, c in game["win_line"]]
             if len(points) >= 2:
                 canvas.create_line(points[0][0], points[0][1],
                                    points[-1][0], points[-1][1],
                                    fill="#e53e3e", width=4)
-
-        # 黑棋禁手点（服务器计算）：红叉提示，方便玩家避开三三/四四/长连
-        for r, c in game.get("forbidden") or []:
-            x, y = MARGIN + c * STEP, MARGIN + r * STEP
-            canvas.create_line(x - 5, y - 5, x + 5, y + 5,
-                               fill="#b23b3b", width=2)
-            canvas.create_line(x - 5, y + 5, x + 5, y - 5,
-                               fill="#b23b3b", width=2)
-
-        # 触发禁手的棋子与棋形用金色标出
-        foul = game.get("foul")
-        if foul:
-            for line in foul.get("lines") or []:
-                if len(line) >= 2:
-                    points = [(MARGIN + c * STEP, MARGIN + r * STEP)
-                              for r, c in line]
-                    canvas.create_line(points[0][0], points[0][1],
-                                       points[-1][0], points[-1][1],
-                                       fill="#ffd166", width=3, dash=(5, 3))
-            for r, c in foul.get("points") or []:
-                x, y = MARGIN + c * STEP, MARGIN + r * STEP
-                canvas.create_oval(x - STONE_R - 3, y - STONE_R - 3,
-                                   x + STONE_R + 3, y + STONE_R + 3,
-                                   outline="#ffd166", width=3)
 
     def _draw_stone(self, r, c, stone):
         x, y = MARGIN + c * STEP, MARGIN + r * STEP
@@ -747,13 +776,6 @@ class RoomView(tk.Frame):
             self.turn_label.config(text="该位置已有棋子", fg=DANGER)
             self.after(1200, self._restore_turn_hint)
             return
-        if [r, c] in (self.snapshot["game"].get("forbidden") or []):
-            if not messagebox.askyesno(
-                    "禁手警告",
-                    "该交叉点是黑棋禁手点（三三 / 四四 / 长连）。\n"
-                    "在此落子会立即被判负，确定还要落子吗？",
-                    parent=self):
-                return
         self.move_pending = True
         self.turn_label.config(text="正在提交落子…", fg=MUTED)
         self.app.request("game.move", {"row": r, "col": c},
@@ -796,9 +818,8 @@ class RoomView(tk.Frame):
             "  · 三三、四四、长连（六子及以上）为禁手，走出即判负；\n"
             "  · 五连优先：落子同时成五与形成禁手时仍判黑胜。\n\n"
             "白棋：\n"
-            "  · 无禁手，五连或长连都算获胜。\n\n"
-            "棋盘上的红叉是服务器算出的黑棋禁手点，仅供提示；"
-            "实际判定以服务器为准。",
+            "  · 无禁手，五连、长连、双活三、双活四都算获胜。\n\n"
+            "所有空点都可以直接落子，实际判定以服务器为准。",
             parent=self)
 
     def _sound_text(self):
@@ -825,6 +846,122 @@ class RoomView(tk.Frame):
                 and old_game.get("serial") == new_game.get("serial")
                 and new_game.get("moves", 0) > old_game.get("moves", 0)):
             self.app.sound.play("piece")
+
+    # ---------------- 终局闪烁与横幅 ----------------
+
+    def _handle_end_state(self, previous, snapshot):
+        """终局：实时对局触发闪烁，加入已结束房间则直接显示横幅。"""
+        game = snapshot.get("game")
+        if not game or not game.get("finished"):
+            return
+        serial = game.get("serial")
+        if self._end_serial == serial:
+            return
+        result = game.get("result")
+        if not result or not result.get("banner"):
+            return
+        pending = self._pending_end
+        if pending and pending.get("game_serial") == serial:
+            self._pending_end = None
+            self._start_end_animation(result, serial, pending.get("text"))
+            return
+        if previous is None:
+            self._show_end_banner_static(result, serial)
+            return
+        if previous.get("status") == "playing":
+            self._start_end_animation(result, serial)
+            return
+        self._show_end_banner_static(result, serial)
+
+    def _start_end_animation(self, result, serial, result_text=None):
+        if self._end_serial == serial:
+            return
+        self._cancel_end_timers()
+        self._end_serial = serial
+        self._end_points = {tuple(point) for point in result.get("points") or []}
+        self._end_banner_text = result.get("banner") or ""
+        self._end_banner = None
+        self._end_active = True
+        self._end_visible = False
+        self._pending_end = None
+        self._end_result_text = result_text
+        # 先隐藏目标棋子，再按 0.5s 消失 / 0.5s 显示闪三次。
+        self._draw_current_board()
+        self._schedule_end(500, lambda: self._end_blink_on(1))
+
+    def _end_blink_on(self, cycle):
+        if not self._end_active:
+            return
+        self._end_visible = True
+        self._draw_current_board()
+        if cycle < 3:
+            self._schedule_end(500, lambda: self._end_blink_off(cycle + 1))
+        else:
+            # 第三次显示结束后再显示横幅并播放结算音乐。
+            self._schedule_end(500, self._show_end_banner)
+
+    def _end_blink_off(self, next_cycle):
+        if not self._end_active:
+            return
+        self._end_visible = False
+        self._draw_current_board()
+        self._schedule_end(500, lambda: self._end_blink_on(next_cycle))
+
+    def _show_end_banner(self):
+        if not self._end_active:
+            return
+        self._end_active = False
+        self._end_visible = True
+        self._end_banner = self._end_banner_text
+        self._draw_current_board()
+        self._refresh_end_result_ui()
+        self.app.sound.play("game_over")
+
+    def _refresh_end_result_ui(self):
+        """横幅出现后再揭晓侧栏结果，避免提前剧透。"""
+        if self.snapshot is not None:
+            you = self.snapshot.get("you") or {}
+            self._render_status(self.snapshot, self.snapshot.get("game"),
+                                you.get("role"), you.get("seat"))
+        if self._end_result_text:
+            text = self._end_result_text
+            self._end_result_text = None
+            self.append_system(text)
+
+    def _show_end_banner_static(self, result, serial):
+        self._cancel_end_timers()
+        self._end_serial = serial
+        self._end_points = set()
+        self._end_banner_text = result.get("banner") or ""
+        self._end_active = False
+        self._end_visible = True
+        self._end_banner = self._end_banner_text
+        self._pending_end = None
+        self._draw_current_board()
+
+    def _reset_end_state(self):
+        self._cancel_end_timers()
+        self._end_serial = None
+        self._end_points = set()
+        self._end_banner_text = ""
+        self._end_active = False
+        self._end_visible = True
+        self._end_banner = None
+        self._pending_end = None
+        self._end_result_text = None
+
+    def _schedule_end(self, delay, callback):
+        aid = self.after(delay, callback)
+        self._end_after_ids.append(aid)
+        return aid
+
+    def _cancel_end_timers(self):
+        for aid in self._end_after_ids:
+            try:
+                self.after_cancel(aid)
+            except tk.TclError:
+                pass
+        self._end_after_ids = []
 
     def leave_room(self):
         if (self.snapshot and self.snapshot["status"] == "playing"
@@ -870,7 +1007,7 @@ class RoomView(tk.Frame):
         self.chat_text.see("end")
 
     def show_result(self, data):
-        """展示结算结果；同一局只弹一次。"""
+        """记录结算结果；横幅揭晓后再写入聊天，同一局只处理一次。"""
         serial = data.get("game_serial")
         if serial in self.shown_results:
             return
@@ -885,10 +1022,22 @@ class RoomView(tk.Frame):
             delta = info.get("delta", 0)
             lines.append("%s：%s 积分（%s%d）"
                          % (name, info.get("score"), "+" if delta > 0 else "", delta))
-        self.append_system("对局结束：" + "；".join(lines))
-        messagebox.showinfo("对局结束",
-                            "%s\n\n%s" % (lines[0], "\n".join(lines[1:])),
-                            parent=self)
+        result_text = "对局结束：" + "；".join(lines)
+
+        if self._end_serial == serial:
+            # 实时终局：等横幅出现后再揭晓结果。
+            if self._end_banner:
+                self.append_system(result_text)
+            else:
+                self._end_result_text = result_text
+        else:
+            game = (self.snapshot or {}).get("game") or {}
+            if (game.get("finished") and game.get("serial") == serial
+                    and game.get("result")):
+                self._start_end_animation(game["result"], serial, result_text)
+            else:
+                self._pending_end = {"game_serial": serial, "text": result_text}
+
         me = (self.app.user or {}).get("username")
         if me and me in scores:
             self.app.update_user_score(scores[me].get("score"))

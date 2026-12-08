@@ -23,7 +23,9 @@ from common.protocol import (
     ROOM_PLAYING, ProtocolError, decode_message, send_message, set_keepalive,
 )
 from server.database import Database, DuplicateUser
-from server.game import GomokuGame, MoveError
+from server.game import (
+    GomokuGame, MoveError, REASON_DISCONNECT, REASON_RESIGN,
+)
 from server.room import MAX_PLAYERS, Room
 from server.session import Session
 
@@ -442,7 +444,7 @@ class GameServer:
                 raise ServerError("观战者不能认输")
             if room.game is None or room.game.finished:
                 raise ServerError("当前没有进行中的对局")
-            room.game.forfeit(slot.seat, "对手认输")
+            room.game.forfeit(slot.seat, REASON_RESIGN, "resign")
             over = self._settle_if_needed(room)
             snapshot = room.snapshot(session.username)
         self.push_room(room)
@@ -611,7 +613,7 @@ class GameServer:
             with room.lock:
                 slot = room.player(sess.username)
                 if slot is not None and room.game is not None and not room.game.finished:
-                    room.game.forfeit(slot.seat, "对手掉线")
+                    room.game.forfeit(slot.seat, REASON_DISCONNECT, "disconnect")
                     over = self._settle_if_needed(room)
                 room.remove_member(sess.username)
                 empty = not room.players and not room.spectators

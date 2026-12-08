@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""连珠规则测试：三三 / 四四 / 长连禁手、五连优先、白棋无禁手。
+"""连珠规则测试：三三 / 四四 / 长连禁手、五连优先、白棋双活三 / 双活四获胜。
 
 包含两部分：
 1. 直接对 GomokuGame 落子，覆盖各种棋形；
@@ -23,6 +23,8 @@ from server.game import (  # noqa: E402
     REASON_BLACK_DOUBLE_THREE,
     REASON_BLACK_OVERLINE,
     REASON_FIVE,
+    REASON_WHITE_DOUBLE_FOUR,
+    REASON_WHITE_DOUBLE_THREE,
     REASON_WHITE_OVERLINE,
 )
 from tests.agent import Agent  # noqa: E402
@@ -129,23 +131,74 @@ def test_five_priority():
     print("[rules] 五连优先于禁手 OK")
 
 
-def test_white_has_no_forbidden():
-    # 白棋可以自由走出三三棋形
+def test_white_winning_shapes():
+    # 白棋摆出双活三：直接获胜，而不是按黑棋禁手判负。
     game = make_game(white_cells=[(7, 5), (7, 6), (5, 7), (6, 7)],
                      turn=WHITE)
     play(game, 7, 7)
-    assert not game.finished and game.foul is None
-    assert game.turn == BLACK
-    print("[rules] 白棋无禁手 OK")
+    assert game.finished and game.winner == WHITE
+    assert game.foul is None
+    assert game.reason == REASON_WHITE_DOUBLE_THREE
+    assert game.result_info()["banner"] == "白子\u3000双活三\u3000获胜"
+    print("[rules] 白棋双活三获胜 OK")
+
+    # 白棋摆出双活四：直接获胜。
+    game = make_game(white_cells=[(7, 4), (7, 5), (7, 6),
+                                  (4, 7), (5, 7), (6, 7)],
+                     turn=WHITE)
+    play(game, 7, 7)
+    assert game.finished and game.winner == WHITE
+    assert game.foul is None
+    assert game.reason == REASON_WHITE_DOUBLE_FOUR
+    assert game.result_info()["banner"] == "白子\u3000双活四\u3000获胜"
+    print("[rules] 白棋双活四获胜 OK")
 
 
 def test_forbidden_query_consistency():
     """禁手点查询结果必须与实际落子判定一致。"""
     game = make_game(black_cells=[(7, 5), (7, 6), (5, 7), (6, 7)])
     point_forbidden = game.is_forbidden_point(7, 7)
+    # 服务器仍能查询禁手点，但快照不再下发提示落点。
+    assert point_forbidden
+    assert game.snapshot()["forbidden"] == []
     play(game, 7, 7)
     assert point_forbidden == (game.foul is not None)
     print("[rules] 禁手点查询与落子判定一致 OK")
+
+
+def test_result_banners():
+    """服务器生成严格对齐的终局横幅，客户端直接渲染。"""
+    game = make_game(black_cells=[(7, 3), (7, 4), (7, 5), (7, 6)])
+    play(game, 7, 7)
+    assert game.result_info()["banner"] == "黑子\u3000五连珠\u3000获胜"
+
+    game = make_game(white_cells=[(7, 3), (7, 4), (7, 5), (7, 6), (7, 8)],
+                     turn=WHITE)
+    play(game, 7, 7)
+    assert game.result_info()["banner"] == "白子\u3000长连\u3000\u3000获胜"
+
+    game = make_game(black_cells=[(7, 5), (7, 6), (5, 7), (6, 7)])
+    play(game, 7, 7)
+    assert game.result_info()["banner"] == "黑子\u3000三三禁手判负"
+
+    game = make_game(black_cells=[(7, 5), (7, 6), (5, 7), (6, 7)],
+                     white_cells=[(0, 0), (0, 1)], turn=BLACK)
+    game.forfeit(0, "对手认输", "resign")
+    info = game.result_info()
+    assert info["banner"] == "黑子认输\u3000白子获胜"
+    assert sorted(info["points"]) == [[5, 7], [6, 7], [7, 5], [7, 6]]
+    assert all(game.board[r][c] == BLACK for r, c in info["points"])
+
+    game = make_game(black_cells=[(7, 7)])
+    game.winner = 3
+    game.reason = "棋盘已满"
+    game.last_move = (7, 7)
+    assert game.result_info()["banner"] == "平局\u3000\u3000\u3000满盘\u3000\u3000"
+    assert game.result_info()["points"] == [[7, 7]]
+
+    game.reason = "无子可落"
+    assert game.result_info()["banner"] == "平局\u3000\u3000握手言和\u3000"
+    print("[rules] 终局横幅格式 OK")
 
 
 def test_server_foul_settlement():
@@ -218,8 +271,9 @@ def main():
     test_double_four()
     test_allowed_shapes()
     test_five_priority()
-    test_white_has_no_forbidden()
+    test_white_winning_shapes()
     test_forbidden_query_consistency()
+    test_result_banners()
     test_server_foul_settlement()
     print("\n全部连珠规则测试通过")
     return 0

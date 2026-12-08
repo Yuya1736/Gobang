@@ -5,7 +5,7 @@
 
 * 黑棋必须正好五连才能获胜；
 * 黑棋禁手：长连（六子及以上）、四四、三三，走出即判负；
-* 白棋不受限制，五连或长连都算获胜；
+* 白棋不受限制，五连、长连、双活三、双活四都算获胜；
 * 五连优先于禁手：黑棋落子同时成五与形成禁手时，仍判黑胜（RIF 9.2）。
 
 判定完全由服务器完成，客户端只渲染 ``snapshot()`` 的结果。
@@ -18,9 +18,17 @@ DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
 # 判定结果文字（服务器与测试共用）
 REASON_FIVE = "五连获胜"
 REASON_WHITE_OVERLINE = "白棋长连获胜"
+REASON_WHITE_DOUBLE_FOUR = "白棋双活四获胜"
+REASON_WHITE_DOUBLE_THREE = "白棋双活三获胜"
 REASON_BLACK_OVERLINE = "黑棋长连禁手判负"
 REASON_BLACK_DOUBLE_FOUR = "黑棋四四禁手判负"
 REASON_BLACK_DOUBLE_THREE = "黑棋三三禁手判负"
+REASON_DRAW_FULL = "棋盘已满"
+REASON_RESIGN = "对手认输"
+REASON_DISCONNECT = "对手掉线"
+
+# 横幅文字中的全角空格，用于让各字段占据固定的展示宽度。
+FULLWIDTH_SPACE = "\u3000"
 
 # 一着棋最多影响以落点为中心、半径 4 的直线范围：
 # 五连窗口、补成五连的落点、补成活四的落点都在这个范围内。
@@ -47,9 +55,13 @@ class GomokuGame:
         self.last_move = None
         self.winner = 0               # 0=进行中 1=黑胜 2=白胜 3=平局
         self.win_line = []            # 构成五连/长连的坐标
+        self.win_kind = ""            # five / overline / double_four / double_three / foul
+        self.win_groups = []          # 成五、双活四或双活三的棋形分组
         self.reason = ""
         self.settled = False          # 积分是否已结算
         self.foul = None              # 黑棋禁手详情（无禁手时为 None）
+        self.forfeit_seat = None      # 认输或掉线判负的席位
+        self.forfeit_kind = ""        # resign / disconnect
         self._forbidden_cache = None  # 当前局面下黑棋禁手点缓存
 
     @property
@@ -90,16 +102,19 @@ class GomokuGame:
 
         if not self.finished and len(self.moves) >= BOARD_SIZE * BOARD_SIZE:
             self.winner = 3
-            self.reason = "棋盘已满"
+            self.reason = REASON_DRAW_FULL
+            self.win_kind = "draw_full"
         if not self.finished:
             self.turn = WHITE if self.turn == BLACK else BLACK
 
-    def forfeit(self, seat, reason):
+    def forfeit(self, seat, reason, kind="resign"):
         """该席位判负（认输或掉线）；对局已结束时不做处理。"""
         if self.finished:
             return
         self.winner = self.stone_of(1 - seat)
         self.reason = reason
+        self.forfeit_seat = seat
+        self.forfeit_kind = kind
 
     # ==================== 黑棋规则 ====================
 
@@ -108,7 +123,7 @@ class GomokuGame:
         five = self._five_line(row, col, BLACK)
         if five:
             # 五连优先：即使同时形成长连/四四/三三，也判黑胜。
-            self._win(BLACK, REASON_FIVE, five)
+            self._win(BLACK, REASON_FIVE, five, "five")
             return
 
         overline = self._overline_line(row, col, BLACK)
@@ -117,13 +132,13 @@ class GomokuGame:
                                "长连禁手", [overline])
             return
 
-        fours = self._fours(row, col)
+        fours = self._fours(row, col, BLACK)
         if len(fours) >= 2:
             self._lose_by_foul("double_four", REASON_BLACK_DOUBLE_FOUR,
                                "四四禁手", self._sorted_groups(fours))
             return
 
-        threes = self._threes(row, col, {(row, col)})
+        threes = self._threes(row, col, {(row, col)}, BLACK)
         if len(threes) >= 2:
             self._lose_by_foul("double_three", REASON_BLACK_DOUBLE_THREE,
                                "三三禁手", self._sorted_groups(threes))
@@ -131,24 +146,58 @@ class GomokuGame:
     # ==================== 白棋规则 ====================
 
     def _judge_white(self, row, col):
-        """白棋无禁手：五连或长连都获胜。"""
+        """白棋无禁手：五连、长连、双活四或双活三都获胜。"""
         line = self._at_least_five_line(row, col, WHITE)
         if line:
-            reason = REASON_FIVE if len(line) == 5 else REASON_WHITE_OVERLINE
-            self._win(WHITE, reason, line)
+            if len(line) == 5:
+                self._win(WHITE, REASON_FIVE, line, "five")
+            else:
+                self._win(WHITE, REASON_WHITE_OVERLINE, line, "overline")
+            return
+
+        live_fours = self._live_fours(row, col, WHITE)
+        if len(live_fours) >= 2:
+            groups = self._sorted_groups(live_fours)
+            self._win(WHITE, REASON_WHITE_DOUBLE_FOUR,
+                      self._flatten_groups(groups), "double_four", groups)
+            return
+
+        threes = self._threes(row, col, set(), WHITE)
+        if len(threes) >= 2:
+            groups = self._sorted_groups(threes)
+            self._win(WHITE, REASON_WHITE_DOUBLE_THREE,
+                      self._flatten_groups(groups), "double_three", groups)
 
     # ==================== 结果记录 ====================
 
-    def _win(self, stone, reason, line):
+    def _win(self, stone, reason, line, kind="five", groups=None):
         self.winner = stone
         self.reason = reason
+        self.win_kind = kind
         self.win_line = list(line)
+        self.win_groups = ([list(group) for group in groups]
+                           if groups is not None else [list(line)])
+
+    @staticmethod
+    def _flatten_groups(groups):
+        """把多个棋形分组整理为去重后的坐标序列。"""
+        points = []
+        seen = set()
+        for group in groups:
+            for point in group:
+                point = tuple(point)
+                if point not in seen:
+                    seen.add(point)
+                    points.append([point[0], point[1]])
+        return points
 
     def _lose_by_foul(self, kind, reason, label, groups):
         """黑棋禁手：落子有效，但立即判白胜。"""
         self.winner = WHITE
         self.reason = reason
+        self.win_kind = "foul"
         self.win_line = []
+        self.win_groups = [[list(point) for point in group] for group in groups]
         points = []
         seen = set()
         for group in groups:
@@ -233,41 +282,54 @@ class GomokuGame:
                 and self.board[before[0]][before[1]] == EMPTY
                 and self.board[after[0]][after[1]] == EMPTY)
 
-    def _fours(self, row, col):
-        """落子后形成的“四”的集合。
+    def _four_completions(self, row, col, stone):
+        """枚举落子后各个“四”及其成五点。
 
-        一个“四”是四颗黑子，只需再落一子就能正好成五。活四的两个成五点
-        属于同一组四颗棋子，因此只算一个四（避免把活四误判成四四禁手）。
+        一个“四”是四颗同色棋子，只需再落一子就能正好成五；返回
+        ``{四颗棋子的坐标集合: 成五点集合}``。活四有两个成五点，冲四只有一个。
         """
-        fours = set()
+        completions = {}
         for dr, dc in DIRECTIONS:
             for er, ec in self._line_cells(row, col, dr, dc):
                 if self.board[er][ec] != EMPTY:
                     continue
-                self.board[er][ec] = BLACK
+                self.board[er][ec] = stone
                 try:
-                    line = self._contiguous(row, col, BLACK, dr, dc)
+                    line = self._contiguous(row, col, stone, dr, dc)
                     if len(line) == 5 and (er, ec) in line:
-                        fours.add(frozenset(line) - {(er, ec)})
+                        group = frozenset(line) - {(er, ec)}
+                        completions.setdefault(group, set()).add((er, ec))
                 finally:
                     self.board[er][ec] = EMPTY
-        return fours
+        return completions
 
-    def _threes(self, row, col, seen):
-        """落子后形成的“三”的集合。
+    def _fours(self, row, col, stone=BLACK):
+        """落子后形成的“四”的集合（活四与冲四都算）。"""
+        return set(self._four_completions(row, col, stone))
 
-        一个“三”是三颗黑子，只需再落一子就能形成活四。补成活四的落点
+    def _live_fours(self, row, col, stone=BLACK):
+        """落子后形成的“活四”的集合（必须有两个成五点）。"""
+        return {group for group, points
+                in self._four_completions(row, col, stone).items()
+                if len(points) >= 2}
+
+    def _threes(self, row, col, seen=None, stone=BLACK):
+        """落子后形成的“活三”集合。
+
+        一个“三”是三颗同色棋子，只需再落一子就能形成活四。黑棋的补点
         本身也必须是合法落点（不能是黑棋禁手），否则这个三是“假三”，
-        不计入三三禁手（RIF 9.3）。
+        不计入三三禁手（RIF 9.3）；白棋无禁手，补点全部计入。
         """
+        if seen is None:
+            seen = set()
         threes = set()
         for dr, dc in DIRECTIONS:
             for er, ec in self._line_cells(row, col, dr, dc):
                 if self.board[er][ec] != EMPTY:
                     continue
-                self.board[er][ec] = BLACK
+                self.board[er][ec] = stone
                 try:
-                    line = self._contiguous(row, col, BLACK, dr, dc)
+                    line = self._contiguous(row, col, stone, dr, dc)
                     open_four = (len(line) == 4 and (er, ec) in line
                                  and self._ends_open_and_empty(line, dr, dc))
                     group = frozenset(line) - {(er, ec)} if open_four else None
@@ -275,7 +337,7 @@ class GomokuGame:
                     self.board[er][ec] = EMPTY
                 if group is None:
                     continue
-                if self._is_forbidden_point(er, ec, seen):
+                if stone == BLACK and self._is_forbidden_point(er, ec, seen):
                     continue
                 threes.add(group)
         return threes
@@ -283,7 +345,7 @@ class GomokuGame:
     # ==================== 禁手判定 ====================
 
     def is_forbidden_point(self, row, col):
-        """判断黑棋在空点落子是否为禁手（供测试/提示使用）。"""
+        """判断黑棋在空点落子是否为禁手（供规则测试与落子一致性校验）。"""
         if self.finished or not _in_bounds(row, col):
             return False
         if self.board[row][col] != EMPTY:
@@ -316,8 +378,9 @@ class GomokuGame:
             self.board[row][col] = EMPTY
 
     def forbidden_points(self):
-        """当前局面下黑棋的所有禁手点（用于客户端红叉提示）。
+        """当前局面下黑棋的所有禁手点（供规则测试与服务器判定使用）。
 
+        客户端不再展示禁手提示点；此方法保留给规则查询和落子一致性测试。
         只有轮到黑棋且棋盘上至少有两颗黑子时才可能形成三三/四四/长连；
         其余情况直接返回空列表。结果按当前局面缓存，落子后失效。
         """
@@ -349,6 +412,69 @@ class GomokuGame:
         self._forbidden_cache = points
         return [list(p) for p in points]
 
+    # ==================== 终局结果 ====================
+
+    @staticmethod
+    def _side_text(stone):
+        return "黑" if stone == BLACK else "白"
+
+    def result_info(self):
+        """终局结果：横幅文字、闪烁目标以及结算类型。
+
+        客户端只渲染本结构，不在客户端推断胜负或自行拼装横幅。
+        """
+        if not self.finished:
+            return None
+        if self.winner == 3:
+            if self.reason == REASON_DRAW_FULL:
+                banner = ("平局" + FULLWIDTH_SPACE * 3 + "满盘"
+                          + FULLWIDTH_SPACE * 2)
+                kind = "draw_full"
+            else:
+                banner = ("平局" + FULLWIDTH_SPACE * 2 + "握手言和"
+                          + FULLWIDTH_SPACE)
+                kind = "draw"
+            points = [list(self.last_move)] if self.last_move else []
+            return {"banner": banner, "kind": kind, "shape": kind,
+                    "points": points, "side": None}
+
+        if self.foul:
+            points = [list(point) for point in self.foul.get("points") or []]
+            return {"banner": "黑子%s%s判负" % (FULLWIDTH_SPACE,
+                                              self.foul.get("label") or "禁手"),
+                    "kind": "foul", "shape": self.foul.get("type") or "foul",
+                    "points": points, "side": "black"}
+
+        if self.forfeit_seat is not None:
+            loser = self.stone_of(self.forfeit_seat)
+            winner = self.stone_of(1 - self.forfeit_seat)
+            word = "认输" if self.forfeit_kind == "resign" else "掉线"
+            banner = "%s子%s%s%s子获胜" % (
+                self._side_text(loser), word,
+                FULLWIDTH_SPACE, self._side_text(winner))
+            points = [[r, c] for r in range(BOARD_SIZE)
+                      for c in range(BOARD_SIZE) if self.board[r][c] == loser]
+            return {"banner": banner, "kind": self.forfeit_kind or "resign",
+                    "shape": "forfeit", "points": points,
+                    "side": "black" if loser == BLACK else "white"}
+
+        side = self._side_text(self.winner)
+        labels = {"five": "五连珠", "overline": "长连",
+                  "double_four": "双活四", "double_three": "双活三"}
+        label = labels.get(self.win_kind, "五连珠")
+        # 三字棋形的两侧各留一个全角空格；两字棋形在右侧补一个，
+        # 使「黑子　五连珠　获胜」「白子　长连　　获胜」等横幅对齐。
+        banner = "%s子%s%s%s%s获胜" % (
+            side, FULLWIDTH_SPACE, label,
+            FULLWIDTH_SPACE if len(label) == 2 else "",
+            FULLWIDTH_SPACE)
+        if self.win_kind in ("double_four", "double_three"):
+            points = self._flatten_groups(self.win_groups)
+        else:
+            points = [list(point) for point in self.win_line]
+        return {"banner": banner, "kind": "win", "shape": self.win_kind,
+                "points": points, "side": "black" if self.winner == BLACK else "white"}
+
     # ==================== 快照 ====================
 
     def snapshot(self):
@@ -365,7 +491,8 @@ class GomokuGame:
             "reason": self.reason,
             "finished": self.finished,
             "foul": self.foul,
-            # 黑棋轮次时给出所有禁手点，客户端用红叉标出，方便玩家避坑。
-            "forbidden": (self.forbidden_points()
-                          if not self.finished and self.turn == BLACK else []),
+            "result": self.result_info(),
+            # 禁手点仍在服务器计算，但不再下发给客户端作提示落点；
+            # 所有空点都以同样的悬停样式显示。
+            "forbidden": [],
         }
